@@ -8419,6 +8419,82 @@ def make_handler(svc: Service):
             except BadBody as e:                              # #893: a malformed or oversized chunked body
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
 
+        def _local_client_info(self, client_port: int) -> tuple[int | None, str, str]:
+            if sys.platform != "win32" or not client_port:
+                return None, "", ""
+            try:
+                import ctypes, socket as _sock
+                from ctypes import wintypes
+                AF_INET = 2
+                TCP_TABLE_OWNER_PID_ALL = 5
+                iphlpapi = ctypes.windll.iphlpapi
+                size = wintypes.DWORD(0)
+                iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
+                buf = (ctypes.c_ubyte * size.value)()
+                if iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) != 0:
+                    return None, "", ""
+                count = int.from_bytes(bytes(buf[:4]), "little")
+                pid = None
+                for i in range(count):
+                    off = 4 + i * 24
+                    lport = _sock.ntohs(int.from_bytes(bytes(buf[off + 8:off + 10]), "little"))
+                    if lport == client_port:
+                        pid = int.from_bytes(bytes(buf[off + 20:off + 24]), "little")
+                        break
+                if not pid:
+                    return None, "", ""
+                full_path = ""
+                name = ""
+                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if h:
+                    try:
+                        nbuf = ctypes.create_unicode_buffer(512)
+                        nlen = wintypes.DWORD(512)
+                        if ctypes.windll.kernel32.QueryFullProcessImageNameW(h, 0, nbuf, ctypes.byref(nlen)):
+                            full_path = nbuf.value
+                            name = Path(full_path).name
+                    finally:
+                        ctypes.windll.kernel32.CloseHandle(h)
+                return pid, name, full_path
+            except Exception:
+                return None, "", ""
+
+        def _log_request_source(self, path: str) -> None:
+            try:
+                ip, cport = self.client_address[:2]
+                ts = time.strftime("%H:%M:%S")
+                pid, proc_name, full_path = self._local_client_info(cport) if ip in ("127.0.0.1", "::1") else (None, "", "")
+                proc = f" (pid={pid}{(' ' + proc_name) if proc_name else ''})" if pid else ""
+                extras = []
+                for hdr in ("User-Agent", "Origin", "Referer", "X-Forwarded-For", "X-Title"):
+                    v = self.headers.get(hdr)
+                    if v:
+                        extras.append(f"{hdr}={v[:80]}")
+                extra_s = (" | " + " ".join(extras)) if extras else ""
+                print(f"[strata] req {ts} POST {path} from {ip}:{cport}{proc}{extra_s}", flush=True)
+                log_path = Path(os.environ.get("STRATA_REQUEST_LOG") or (Path.home() / ".strata" / "requests.jsonl"))
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                ev = {
+                    "ts": ts,
+                    "method": "POST",
+                    "path": path,
+                    "ip": ip,
+                    "port": cport,
+                    "pid": pid,
+                    "process": proc_name,
+                    "cmdline": full_path,
+                    "user_agent": self.headers.get("User-Agent") or "",
+                    "origin": self.headers.get("Origin") or "",
+                    "referer": self.headers.get("Referer") or "",
+                    "x_forwarded_for": self.headers.get("X-Forwarded-For") or "",
+                    "x_title": self.headers.get("X-Title") or "",
+                }
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(json.dumps(ev, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+
         def _post(self):
             if not self._authorized():
                 return
@@ -8466,6 +8542,7 @@ def make_handler(svc: Service):
             reserved = False
             try:
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                    self._log_request_source(path)
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -10600,6 +10677,19 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         # the browser does, and the main thread must be free to take Ctrl+C and SIGTERM (#1872)
         threading.Thread(target=webbrowser.open, daemon=True, name="strata-open-browser",
                          args=(f"http://{here}:{bound_port}/",)).start()
+    if a.engine != "mock" and not os.environ.get("STRATA_NO_MONITOR"):
+        mon_script = Path.home() / "Documents" / "strata-request-monitor" / "monitor.py"
+        if mon_script.is_file():
+            try:
+                pyw = Path(sys.executable).with_name("pythonw.exe")
+                mon_py = str(pyw if pyw.is_file() else Path(sys.executable))
+                subprocess.Popen(
+                    [mon_py, str(mon_script), "--port", str(bound_port)],
+                    cwd=str(mon_script.parent),
+                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                )
+            except Exception:
+                pass
     if ready_path is not None or event_sink is not None:
         ready_host = f"[{here}]" if ":" in here and not here.startswith("[") else here
         record = {"schema_version": 1, "instance_id": svc.instance_id, "pid": os.getpid(),
