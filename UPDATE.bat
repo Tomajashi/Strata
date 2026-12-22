@@ -12,9 +12,11 @@ if /i not "%BRANCH%"=="main" (
   echo  Not on branch main ^(on "%BRANCH%"^); skipping upstream fork sync.
   goto :run
 )
-for /f "delims=" %%S in ('git -C "%~dp0." status --porcelain --untracked-files=no 2^>nul') do (
-  echo  Uncommitted changes in tracked files: commit or stash them first.
-  goto :syncfail
+set "DIRTY="
+for /f "delims=" %%S in ('git -C "%~dp0." status --porcelain --untracked-files=no 2^>nul') do set "DIRTY=1"
+if defined DIRTY (
+  call :auto_commit
+  if errorlevel 1 goto :syncfail
 )
 echo  Syncing fork with origin and upstream ...
 git -C "%~dp0." fetch origin main
@@ -50,3 +52,18 @@ exit /b 1
 endlocal
 call "%~dp0START-HERE.bat" --update %*
 exit /b %errorlevel%
+
+:auto_commit
+echo  Uncommitted changes in tracked files detected; auto-committing ...
+git -C "%~dp0." add -u
+if errorlevel 1 exit /b 1
+set "TS="
+for /f "delims=" %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH:mm" 2^>nul') do set "TS=%%T"
+if defined TS (
+  git -C "%~dp0." commit -m "Auto-commit local changes before upstream sync (%TS%)"
+) else (
+  git -C "%~dp0." commit -m "Auto-commit local changes before upstream sync"
+)
+if errorlevel 1 exit /b 1
+echo  Auto-committed local changes.
+exit /b 0

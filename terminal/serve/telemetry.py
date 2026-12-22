@@ -113,6 +113,15 @@ class _Nvml:
         out["pcie_tx_mb"] = self._pcie_mb(0)
         return out
 
+    def energy_j(self):
+        v = ctypes.c_ulonglong()
+        try:
+            if self.lib.nvmlDeviceGetTotalEnergyConsumption(self.dev, ctypes.byref(v)) == 0:
+                return v.value / 1000.0
+        except (AttributeError, OSError):
+            pass
+        return None
+
     def _pcie_mb(self, counter):
         kb = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(counter))           # KB/s
         if kb is not None and kb > PCIE_KB_S_MAX:                                        # wrapped: the next read is good
@@ -1916,6 +1925,8 @@ class Telemetry:
             "psutil": self.ps is not None,
         }
         self._disk_prev = None
+        self._energy_j = 0.0
+        self._energy_prev = None
         self._stop = threading.Event()
         self._wake = threading.Condition()
         self._last_read = time.monotonic()
@@ -2021,11 +2032,54 @@ class Telemetry:
                 continue
             with self.lock:
                 self.now = s
+                pw = s.get("gpu_power")
+                if isinstance(pw, (int, float)) and pw >= 0 and pw == pw and pw < float("inf"):
+                    mono = time.monotonic()
+                    if self._energy_prev is not None:
+                        prev_t, prev_w = self._energy_prev
+                        dt = mono - prev_t
+                        if 0.0 < dt <= 15.0:
+                            self._energy_j += ((prev_w + float(pw)) * 0.5) * dt
+                    self._energy_prev = (mono, float(pw))
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
                           "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
             self._wait_next()
+
+    def total_energy_j(self):
+        """Cumulative GPU energy in Joules: hardware counter when all cards expose energy_j(), else trapezoidal power integral."""
+        if self.gpus and all(hasattr(g, "energy_j") for _, g in self.gpus):
+            vals = []
+            for _, g in self.gpus:
+                v = g.energy_j()
+                if not isinstance(v, (int, float)) or v != v or v < 0:
+                    vals = None
+                    break
+                vals.append(float(v))
+            if vals is not None:
+                return sum(vals)
+        with self.lock:
+            return self._energy_j if self._energy_prev is not None else None
+
+    def current_power_w(self):
+        """Latest GPU power draw in Watts, or a direct card read when no sample is cached yet."""
+        with self.lock:
+            pw = self.now.get("gpu_power")
+            if isinstance(pw, (int, float)) and pw >= 0 and pw == pw and pw < float("inf"):
+                return float(pw)
+        if self.gpu.ok():
+            vals = []
+            for _, g in self.gpus:
+                try:
+                    p = g.read().get("power")
+                except Exception:  # noqa: BLE001
+                    p = None
+                if isinstance(p, (int, float)) and p >= 0 and p == p and p < float("inf"):
+                    vals.append(float(p))
+            if vals:
+                return sum(vals)
+        return None
 
     def snapshot(self):
         self._last_read = time.monotonic()

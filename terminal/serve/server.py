@@ -4767,6 +4767,7 @@ class Service:
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
+        self.token_db_path: Path | None = None           # persistent SQLite token usage log (set in main())
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -6811,6 +6812,9 @@ class Service:
                             self.status.update(st)
                         self.last_request_at = time.time()
                         rate.clear()                    # the previous request's samples must not leak into this one
+                    req_mono_start = time.monotonic()
+                    _tel = getattr(self, "telemetry", None)
+                    energy_start_j = _tel.total_energy_j() if (_tel is not None and hasattr(_tel, "total_energy_j")) else None
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought, wraps = ids, 0, 0  # thought: the reasoning tokens so far (the budget's count); wraps: the wrap-ups done
@@ -7187,6 +7191,15 @@ class Service:
                 finally:
                     # #266: settle this request's status, history and totals while still holding the fifo: once
                     # it is released the next request sets its own status, which this must not record or clear
+                    token_event = None
+                    token_db_path = None
+                    _tel = getattr(self, "telemetry", None)
+                    energy_end_j = _tel.total_energy_j() if (_tel is not None and hasattr(_tel, "total_energy_j")) else None
+                    fallback_power_w = None
+                    if energy_start_j is None or energy_end_j is None or energy_end_j < energy_start_j:
+                        if _tel is not None and hasattr(_tel, "current_power_w"):
+                            fallback_power_w = _tel.current_power_w()
+                    req_elapsed_s = max(0.05, time.monotonic() - req_mono_start)
                     with self.status_lock:
                         if st.get("busy") and not timed_out:
                             last = request_stats(segments)          # only this request's own DONEs count
@@ -7204,6 +7217,17 @@ class Service:
                                 # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                 # counts those (the prompt it really read): that is the prompt_tokens a client is told
                                 image_prompt_tokens = int(last.get("prompt_tokens") or 0)
+                            active_n = max(1, len(self.live_reqs)) if par else 1
+                            gpu_energy_wh = None
+                            gpu_power_w = None
+                            if not admission_rejected:
+                                if energy_start_j is not None and energy_end_j is not None and energy_end_j >= energy_start_j:
+                                    delta_j = energy_end_j - energy_start_j
+                                    gpu_energy_wh = round((delta_j / active_n) / 3600.0, 6)
+                                    gpu_power_w = round(delta_j / req_elapsed_s, 1)
+                                elif isinstance(fallback_power_w, (int, float)) and not isinstance(fallback_power_w, bool) and fallback_power_w >= 0:
+                                    gpu_power_w = round(float(fallback_power_w), 1)
+                                    gpu_energy_wh = round((float(fallback_power_w) * req_elapsed_s / active_n) / 3600.0, 6)
                             record = ({
                                 "id": request_id,
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
@@ -7224,7 +7248,9 @@ class Service:
                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
-                                "drafts_accepted": last.get("drafts_accepted")})
+                                "drafts_accepted": last.get("drafts_accepted"),
+                                "gpu_energy_wh": gpu_energy_wh,
+                                "gpu_power_w": gpu_power_w})
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             if getattr(self.engine, "nemochonk_engine", False) is True:     # NemoChonk-Nano-95B-A7B: the same, serve/nemochonk_kind.py stats_view
@@ -7247,6 +7273,22 @@ class Service:
                                 if fresh is not None and fresh is not before:      # the engine's clock for THIS request
                                     timings = request_timings(seen, n, last)
                                     self.last_timings = dict(timings, at=int(time.time())) if timings else None
+                                if self.token_db_path is not None:
+                                    token_db_path = self.token_db_path
+                                    token_event = {
+                                        "request_id": request_id,
+                                        "ts_epoch": time.time(),
+                                        "model": self.model,
+                                        "prompt_tokens": seen,
+                                        "reused_tokens": int(last.get("reused") or 0),
+                                        "output_tokens": n,
+                                        "duration_s": record["duration_s"],
+                                        "decode_tok_s": record["decode_tok_s"],
+                                        "finish": finish,
+                                        "gpu_energy_wh": gpu_energy_wh,
+                                        "gpu_power_w": gpu_power_w,
+                                        "client_info": getattr(self.request_trace, "client_info", None),
+                                    }
                             self.last_request_at = time.time()
                             now = time.time()
                             el = now - st.get("started", now)
@@ -7281,6 +7323,9 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                    if token_event is not None and token_db_path is not None:
+                        from serve import token_log
+                        token_log.safe_record_token_event(token_db_path, token_event)
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
@@ -8563,6 +8608,7 @@ def make_handler(svc: Service):
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 ev = {
                     "ts": ts,
+                    "ts_epoch": time.time(),
                     "method": "POST",
                     "path": path,
                     "ip": ip,
@@ -8576,6 +8622,7 @@ def make_handler(svc: Service):
                     "x_forwarded_for": self.headers.get("X-Forwarded-For") or "",
                     "x_title": self.headers.get("X-Title") or "",
                 }
+                svc.request_trace.client_info = ev
                 with open(log_path, "a", encoding="utf-8") as lf:
                     lf.write(json.dumps(ev, ensure_ascii=False) + "\n")
             except Exception:
@@ -8800,6 +8847,7 @@ def make_handler(svc: Service):
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
                     svc.request_trace.record = None
+                svc.request_trace.client_info = None
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
@@ -10814,15 +10862,29 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         # the browser does, and the main thread must be free to take Ctrl+C and SIGTERM (#1872)
         threading.Thread(target=webbrowser.open, daemon=True, name="strata-open-browser",
                          args=(f"http://{here}:{bound_port}/",)).start()
+    if a.engine != "mock" and not os.environ.get("STRATA_NO_TOKEN_LOG"):
+        svc.token_db_path = Path(os.environ.get("STRATA_TOKEN_DB") or (Path.home() / ".strata" / "token_usage.db"))
     if a.engine != "mock" and not os.environ.get("STRATA_NO_MONITOR"):
         mon_script = Path.home() / "Documents" / "strata-request-monitor" / "monitor.py"
         if mon_script.is_file():
             try:
                 pyw = Path(sys.executable).with_name("pythonw.exe")
                 mon_py = str(pyw if pyw.is_file() else Path(sys.executable))
+                mon_cmd = [mon_py, str(mon_script), "--port", str(bound_port)]
+                if svc.token_db_path is not None:
+                    mon_cmd += ["--token-db", str(svc.token_db_path)]
+                mon_tab = os.environ.get("STRATA_MONITOR_TAB", "").strip().lower()
+                if mon_tab in ("live", "tokens"):
+                    mon_cmd += ["--tab", mon_tab]
+                mon_env = os.environ.copy()
+                if svc.api_key and not mon_env.get("STRATA_API_KEY"):
+                    keys = key_list(svc.api_key)
+                    if keys:
+                        mon_env["STRATA_API_KEY"] = keys[0]
                 subprocess.Popen(
-                    [mon_py, str(mon_script), "--port", str(bound_port)],
+                    mon_cmd,
                     cwd=str(mon_script.parent),
+                    env=mon_env,
                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
                 )
             except Exception:

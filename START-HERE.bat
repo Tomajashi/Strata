@@ -4,6 +4,7 @@ rem Needs only an NVIDIA or AMD graphics driver. Python is installed for your us
 setlocal
 rem Python reads and writes text as UTF-8, not in the Windows code page (cp1251, cp866, ...): a folder or user name with Cyrillic or other letters stays intact (#3202).
 set "PYTHONUTF8=1"
+if not defined STRATA_TOKEN_DB set "STRATA_TOKEN_DB=%USERPROFILE%\.strata\token_usage.db"
 title Strata
 cd /d "%~dp0"
 rem the Terminal's sources and everything setup writes live in terminal\ (0.2.16 layout); an older clone's .venv moves there once
@@ -50,6 +51,10 @@ exit /b 1
 set "PYTHONNOUSERSITE=1"
 set "PYTHONHOME="
 set "PYTHONPATH="
+set "PY_RUN=python\python.exe"
+if /i "%~1"=="--tokens" goto open_monitor
+if /i "%~1"=="--monitor" goto open_monitor
+if "%~1"=="" if not defined STRATA_NO_MONITOR call :ask_monitor "%PY_RUN%"
 rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
 (
   "python\python.exe" setup.py %*
@@ -58,12 +63,44 @@ rem one block, read before it runs: setup.py --update pulls the newest code, whi
 )
 
 :run
+set "PY_RUN=.venv\Scripts\python.exe"
+if /i "%~1"=="--tokens" goto open_monitor
+if /i "%~1"=="--monitor" goto open_monitor
+if "%~1"=="" if not defined STRATA_NO_MONITOR call :ask_monitor "%PY_RUN%"
 rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
 (
   ".venv\Scripts\python.exe" setup.py %*
   if errorlevel 1 pause
   exit /b
 )
+
+:ask_monitor
+set "MON_SCRIPT=%USERPROFILE%\Documents\strata-request-monitor\monitor.py"
+if not exist "%MON_SCRIPT%" goto :eof
+if exist "%STRATA_TOKEN_DB%" "%~1" -c "import datetime,os,sqlite3; db=os.environ.get('STRATA_TOKEN_DB',''); conn=sqlite3.connect('file:'+db+'?mode=ro',uri=True,timeout=2.0); r=conn.execute('SELECT COUNT(*),COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(output_tokens),0),MIN(ts_epoch) FROM token_events').fetchone(); conn.close(); f=lambda v: f'{v/1e9:.2f}B' if v>=1e9 else f'{v/1e6:.2f}M' if v>=1e6 else f'{v/1e3:.1f}K' if v>=1e4 else f'{v/1e3:.2f}K' if v>=1e3 else str(int(v)); print(f'\n Token history: {f(r[1])} in · {f(r[2])} out · {int(r[0]):,} requests (since {datetime.datetime.fromtimestamp(r[3]).strftime(\"%%Y-%%m-%%d\")})') if r and r[0] else None" 2>nul
+echo.
+set "MON="
+set /p "MON= Request & Token Monitor GUI? (Y = Live, T = Token Graphs, N = No GUI, Enter = Y): "
+if /i "%MON%"=="n" set "STRATA_NO_MONITOR=1" & echo  GUI skipped. Token history logging stays on. & goto :eof
+if /i "%MON%"=="no" set "STRATA_NO_MONITOR=1" & echo  GUI skipped. Token history logging stays on. & goto :eof
+if /i "%MON%"=="t" set "STRATA_NO_MONITOR=" & set "STRATA_MONITOR_TAB=tokens" & goto :eof
+if /i "%MON%"=="tokens" set "STRATA_NO_MONITOR=" & set "STRATA_MONITOR_TAB=tokens" & goto :eof
+set "STRATA_NO_MONITOR="
+set "STRATA_MONITOR_TAB=live"
+goto :eof
+
+:open_monitor
+set "MON_SCRIPT=%USERPROFILE%\Documents\strata-request-monitor\monitor.py"
+if not exist "%MON_SCRIPT%" (
+  echo  Monitor script not found: %MON_SCRIPT%
+  pause
+  exit /b 1
+)
+set "MON_PY=%PY_RUN%"
+for %%P in ("%PY_RUN%") do if exist "%%~dpPpythonw.exe" set "MON_PY=%%~dpPpythonw.exe"
+start "" "%MON_PY%" "%MON_SCRIPT%" --tab tokens --token-db "%STRATA_TOKEN_DB%"
+echo  Opened Token Usage ^& Request Monitor.
+exit /b 0
 
 :findpy
 rem the py launcher first, then python on PATH (not the Microsoft Store stub), then the usual per-user folders
